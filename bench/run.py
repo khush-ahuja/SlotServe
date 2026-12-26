@@ -1,7 +1,7 @@
 """Measure what each serving optimisation is worth, one at a time.
 
 python bench/run.py --model Qwen/Qwen2.5-0.5B-Instruct --out results
-python bench/run.py --device cpu --requests 12 --repeats 1 --rates --out results_cpu   # slow, but no GPU needed
+python bench/run.py --device cpu --requests 16 --slots 6 --repeats 1 --rates --out results_cpu  # slow, no GPU
 """
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from bench.workloads import build  # noqa: E402
 from slotserve import Engine, EngineConfig, Qwen2, Request  # noqa: E402
 from slotserve.__main__ import fetch, stop_ids  # noqa: E402
 
-SLOTS = 16
 SYSTEMS = {  # name -> settings; each of the last three adds to "continuous"
     "one at a time": {"slots": 1},
     "static batch": {"continuous": False},
@@ -47,13 +46,13 @@ def pct(xs: list[float], q: float) -> float:
     return xs[min(len(xs) - 1, int(q * len(xs)))]
 
 
-def engine_for(model, settings: dict) -> Engine:
-    return Engine(model, EngineConfig(**{"slots": SLOTS, "max_len": 1536} | settings))
+def engine_for(model, settings: dict, slots: int) -> Engine:
+    return Engine(model, EngineConfig(**{"slots": slots, "max_len": 1536} | settings))
 
 
-def offline(model, settings, work, stop) -> tuple[dict, list[list[int]]]:
+def offline(model, settings, work, stop, slots: int) -> tuple[dict, list[list[int]]]:
     """Everything is waiting at the start: how fast does the queue empty?"""
-    engine = engine_for(model, settings)
+    engine = engine_for(model, settings, slots)
     sync()
     t = time.perf_counter()
     done = engine.run(requests(work, stop))
@@ -67,13 +66,13 @@ def offline(model, settings, work, stop) -> tuple[dict, list[list[int]]]:
             "mean_batch": s.decode_rows / s.decode_steps}, [r.output for r in done]
 
 
-def online(model, settings, work, stop, rate: float, seed: int) -> dict:
+def online(model, settings, work, stop, slots: int, rate: float, seed: int) -> dict:
     """Requests arrive at random moments, `rate` per second on average: how long do people wait?"""
     rng, at, arrivals = random.Random(seed), 0.0, []
     for _ in work:
         at += rng.expovariate(rate)
         arrivals.append(at)
-    engine, reqs, i = engine_for(model, settings), requests(work, stop), 0
+    engine, reqs, i = engine_for(model, settings, slots), requests(work, stop), 0
     start = time.perf_counter()
     while i < len(reqs) or engine.busy:
         now = time.perf_counter() - start
@@ -92,11 +91,11 @@ def online(model, settings, work, stop, rate: float, seed: int) -> dict:
             "total_p95": pct(total, .95), "gap_p50": pct(gaps, .5), "gap_p95": pct(gaps, .95)}
 
 
-def transformers_generate(hf, tok, work, stop) -> tuple[dict, list[list[int]]]:
+def transformers_generate(hf, tok, work, stop, slots: int) -> tuple[dict, list[list[int]]]:
     """The usual baseline: model.generate on left-padded batches of the same size."""
     out, t = [], time.perf_counter()
-    for i in range(0, len(work), SLOTS):
-        batch = work[i:i + SLOTS]
+    for i in range(0, len(work), slots):
+        batch = work[i:i + slots]
         width = max(len(w["prompt"]) for w in batch)
         pad = [width - len(w["prompt"]) for w in batch]
         ids = torch.tensor([[tok.pad_token_id] * p + w["prompt"] for p, w in zip(pad, batch, strict=True)])
@@ -117,6 +116,7 @@ def main() -> None:
     p.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--requests", type=int, default=128)
+    p.add_argument("--slots", type=int, default=16)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--rates", type=float, nargs="*", default=[2, 4, 8, 16])
     p.add_argument("--out", default="results")
@@ -129,11 +129,11 @@ def main() -> None:
     gpu = a.device.startswith("cuda")
     dtype = torch.float16 if gpu else torch.float32
     model = Qwen2.from_folder(folder, a.device, dtype)
-    offline(model, {}, work["sql"][:a.requests][:32], stop)  # warm-up, not recorded
+    offline(model, {}, work["sql"][:a.requests][:32], stop, a.slots)  # warm-up, not recorded
 
     device = torch.cuda.get_device_name(0) if gpu else f"CPU, {torch.get_num_threads()} threads"
     result = {"model": a.model, "device": device, "dtype": str(dtype).removeprefix("torch."),
-              "torch": torch.__version__, "python": platform.python_version(), "slots": SLOTS, "requests": a.requests,
+              "torch": torch.__version__, "python": platform.python_version(), "slots": a.slots, "requests": a.requests,
               "repeats": a.repeats,
               "prompt_tokens": {k: sum(len(w["prompt"]) for w in v) for k, v in work.items()},
               "offline": {}, "online": {}}
@@ -156,13 +156,13 @@ def main() -> None:
         order = [(w, s) for w in work for s in SYSTEMS]
         random.Random(rep).shuffle(order)  # so that a GPU warming up or slowing down doesn't favour one system
         for w, s in order:
-            r, out = offline(model, SYSTEMS[s], work[w], stop)
+            r, out = offline(model, SYSTEMS[s], work[w], stop, a.slots)
             runs.setdefault((w, s), []).append(r)
             outputs[w][s] = out
             print(f"[{rep}] {w:10} {s:16} {r['tokens_per_s']:7.0f} tok/s", flush=True)
     for rate in a.rates:
         for s in ("static batch", "continuous", "+ both"):
-            r = online(model, SYSTEMS[s], work["assistant"], stop, rate, seed=1)
+            r = online(model, SYSTEMS[s], work["assistant"], stop, a.slots, rate, seed=1)
             result["online"].setdefault(s, []).append(r)
             print(f"{rate}/s {s:16} first token p50 {r['ttft_p50']:.2f}s p95 {r['ttft_p95']:.2f}s", flush=True)
     if gpu:
@@ -173,10 +173,10 @@ def main() -> None:
     gc.collect()
     torch.cuda.empty_cache()
     hf = AutoModelForCausalLM.from_pretrained(folder, dtype=dtype).to(a.device).eval()
-    transformers_generate(hf, tok, work["sql"][:16], stop)
+    transformers_generate(hf, tok, work["sql"][:16], stop, a.slots)
     for rep in range(a.repeats):
         for w in work:
-            r, outputs[w]["transformers generate"] = transformers_generate(hf, tok, work[w], stop)
+            r, outputs[w]["transformers generate"] = transformers_generate(hf, tok, work[w], stop, a.slots)
             runs.setdefault((w, "transformers generate"), []).append(r)
             print(f"[{rep}] {w:10} transformers     {r['tokens_per_s']:7.0f} tok/s", flush=True)
 
