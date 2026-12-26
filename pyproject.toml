@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slotserve"
+version = "0.1.0"
+description = "An LLM inference server built from PyTorch up, with every optimisation measured on its own"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = ["torch>=2.4", "safetensors", "transformers>=4.45", "huggingface_hub", "fastapi", "uvicorn"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "httpx"]
+
+[project.scripts]
+slotserve = "slotserve.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["slotserve*"]
+
+[tool.ruff]
+line-length = 120
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
