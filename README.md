@@ -8,7 +8,7 @@ For production, use [vLLM](https://github.com/vllm-project/vllm) or [SGLang](htt
 
 ## Results
 
-The first full GPU run is in progress. Its numbers, including the cases where an optimisation makes things slower, will be published here.
+The full GPU benchmark has not been run yet. Its numbers, including the cases where an optimisation makes things slower, will be published here.
 
 ## How it works
 
