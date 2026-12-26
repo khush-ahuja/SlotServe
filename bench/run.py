@@ -102,8 +102,9 @@ def transformers_generate(hf, tok, work, stop) -> tuple[dict, list[list[int]]]:
         ids = torch.tensor([[tok.pad_token_id] * p + w["prompt"] for p, w in zip(pad, batch, strict=True)])
         mask = torch.tensor([[0] * p + [1] * (width - p) for p in pad])
         with torch.inference_mode():
-            gen = hf.generate(ids.to(hf.device), attention_mask=mask.to(hf.device), max_new_tokens=batch[0]["max_tokens"], do_sample=False,
-                              repetition_penalty=1.0, eos_token_id=sorted(stop), pad_token_id=tok.pad_token_id)
+            gen = hf.generate(ids.to(hf.device), attention_mask=mask.to(hf.device),
+                              max_new_tokens=batch[0]["max_tokens"], do_sample=False, repetition_penalty=1.0,
+                              eos_token_id=sorted(stop), pad_token_id=tok.pad_token_id)
         for row in gen[:, width:].tolist():
             end = next((j for j, x in enumerate(row) if x in stop), len(row) - 1)
             out.append(row[:end + 1])
