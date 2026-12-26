@@ -137,3 +137,58 @@ def test_a_request_may_fill_the_cache_to_the_last_position(model):
     reqs = Engine(model, EngineConfig(slots=2, max_len=100, speculate=8)).run(
         [Request(prompt, 40), Request([1], 3)])
     assert reqs[0].output == alone(model, prompt, 40)
+
+
+def test_a_burst_with_the_same_start_reads_it_once(model):
+    shared = [i % 97 for i in range(64)]
+    ps = [[*shared, i, i + 1] for i in range(8)] + [[90, 91, 92]]
+    engine = Engine(model, EngineConfig(slots=9, max_len=200, prefix_blocks=64, prefix_block=8, prefill_chunk=16))
+    reqs = [engine.submit(Request(p, 10)) for p in ps]
+    engine.step()
+    assert reqs[8].output and reqs[1].slot < 0            # the unrelated one overtakes, the rest hold back
+    while engine.busy:
+        engine.step()
+    assert engine.stats.prefill_tokens == 66 + 7 * 2 + 3
+    assert [r.cached_tokens for r in reqs] == [0, *[64] * 7, 0]
+    assert [r.output for r in reqs] == [alone(model, p, 10) for p in ps]
+
+
+def test_nobody_waits_for_a_request_that_was_aborted(model):
+    shared = [i % 97 for i in range(64)]
+    engine = Engine(model, EngineConfig(slots=2, max_len=200, prefix_blocks=64, prefix_block=8, prefill_chunk=16))
+    first, second = (engine.submit(Request([*shared, i], 5)) for i in (1, 2))
+    engine.step()
+    assert second.slot < 0
+    engine.abort(first)
+    while engine.busy:
+        engine.step()
+    assert second.output == alone(model, second.prompt, 5)
+
+
+def test_guesses_get_longer_while_right_and_shorter_when_wrong(model, monkeypatch):
+    prompt = [5, 6, 7] * 10
+    truth = alone(model, prompt, 60)
+    asked = []
+
+    def half_right(tokens, k):
+        """Right for the first 30 tokens of output, then right once and wrong after that."""
+        at = len(tokens) - len(prompt)
+        asked.append(k)
+        guess = truth[at:at + k]
+        return guess if at < 30 else [guess[0], *[(t + 1) % 97 for t in guess[1:]]]
+    monkeypatch.setattr("slotserve.engine.draft", half_right)
+    engine = Engine(model, EngineConfig(slots=1, max_len=200, speculate=8))
+    assert engine.run([Request(prompt, 60)])[0].output == truth
+    assert asked[:4] == [2, 4, 8, 8]
+    assert set(asked[-6:-2]) == {2}                       # one right, so two are tried
+    assert engine.stats.accepted < engine.stats.drafted
+
+
+def test_nobody_waits_for_blocks_the_cache_has_no_room_to_keep(model):
+    shared = [i % 97 for i in range(64)]
+    engine = Engine(model, EngineConfig(slots=2, max_len=200, prefix_blocks=2, prefix_block=8))
+    engine.submit(Request([*shared, 1], 40))
+    second = engine.submit(Request([*shared, 2], 5))
+    engine.step()
+    engine.step()
+    assert second.output                                  # as soon as the first has been read, not written

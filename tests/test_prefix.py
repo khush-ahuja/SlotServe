@@ -52,4 +52,5 @@ def test_draft_copies_what_followed_the_latest_match():
     assert draft([1, 2, 3, 4, 8, 2, 3], 4) == [4, 8, 2, 3]   # falls back to a two-token match
     assert draft([1, 2, 3, 4], 4) == []
     assert draft([1, 2, 1, 2], 0) == []
-    assert draft([7, 7, 7, 7], 3) == [7]                     # overlapping match, short by nature
+    assert draft([7, 7, 7, 7], 3) == [7, 7, 7]               # goes on copying past the end
+    assert draft([8, 9, 8, 9, 8], 5) == [9, 8, 9, 8, 9]
