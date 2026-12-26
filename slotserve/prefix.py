@@ -30,21 +30,28 @@ class PrefixCache:
             out.append(key)
         return out
 
+    def reusable(self, tokens: list[int]) -> list[bytes]:
+        """Keys of the blocks this prompt could take from the cache.
+
+        At least one token is always left to compute: its logits choose the first output token.
+        """
+        return self.keys(tokens, (len(tokens) - 1) // self.block)
+
     def _touch(self, keys: list[bytes]) -> None:
         # Last block first, so the start of a prefix is always newer than what follows it. Evicting a
         # start before its continuation would leave blocks that can never be reached again.
         for key in reversed(keys):
             self.store.move_to_end(key)
 
+    def cached(self, keys: list[bytes]) -> int:
+        """How many blocks from the start are stored."""
+        return next((i for i, key in enumerate(keys) if key not in self.store), len(keys))
+
     def load(self, tokens: list[int], cache: KVCache, slot: int) -> int:
         """Copy the longest cached prefix into `slot`; return how many tokens it covers."""
         self.seen_tokens += len(tokens)
-        found = []
-        # Leave at least one token to compute: its logits choose the first output token.
-        for key in self.keys(tokens, (len(tokens) - 1) // self.block):
-            if key not in self.store:
-                break
-            found.append(key)
+        keys = self.reusable(tokens)
+        found = keys[:self.cached(keys)]
         if not found:
             return 0
         n = len(found) * self.block

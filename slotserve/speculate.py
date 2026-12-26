@@ -7,7 +7,11 @@ from __future__ import annotations
 
 
 def draft(tokens: list[int], k: int, max_ngram: int = 3, min_ngram: int = 2) -> list[int]:
-    """Up to `k` tokens that followed the most recent earlier copy of the current ending."""
+    """The `k` tokens that followed the most recent earlier copy of the current ending, or none.
+
+    When that copy runs into the end of the text, the guess goes on copying from itself, so a repeating
+    pattern is continued for as long as asked.
+    """
     if k <= 0:
         return []
     for n in range(max_ngram, min_ngram - 1, -1):
@@ -16,5 +20,8 @@ def draft(tokens: list[int], k: int, max_ngram: int = 3, min_ngram: int = 2) -> 
         tail, first = tokens[-n:], tokens[-n]
         for i in range(len(tokens) - n - 1, -1, -1):
             if tokens[i] == first and tokens[i:i + n] == tail:
-                return tokens[i + n:i + n + k]
+                out: list[int] = []
+                for p in range(i + n, i + n + k):
+                    out.append(tokens[p] if p < len(tokens) else out[p - len(tokens)])
+                return out
     return []

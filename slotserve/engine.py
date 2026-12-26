@@ -47,6 +47,8 @@ class Request:
     token_times: list[float] = field(default_factory=list)
     slot: int = -1
     read: int = 0                           # prompt tokens already in the KV cache
+    blocks: list[bytes] = field(default_factory=list)   # prefix-cache keys of the prompt
+    guess: int = 2                          # tokens to guess next step; follows how well guessing works
     rng: torch.Generator | None = None
 
     @property
@@ -97,6 +99,8 @@ class Engine:
         if req.temperature > 0:
             req.rng = torch.Generator()
             req.rng.manual_seed(req.seed) if req.seed is not None else req.rng.seed()
+        if self.prefix:
+            req.blocks = self.prefix.reusable(req.prompt)
         req.submitted = time.perf_counter()
         self.waiting.append(req)
         return req
@@ -136,12 +140,25 @@ class Engine:
             return
         free = [s for s in range(self.config.slots) if s not in self.running]
         for slot in free:  # lowest first, which keeps the working slots together
-            if not self.waiting:
+            req = next((r for r in self.waiting if not self._better_to_wait(r)), None)
+            if req is None:
                 return
-            req = self.waiting.popleft()
+            self.waiting.remove(req)
             req.slot, self.running[slot] = slot, req
             if self.prefix:
                 req.read = req.cached_tokens = self.prefix.load(req.prompt, self.cache, slot)
+
+    def _better_to_wait(self, req: Request) -> bool:
+        """True while another request is reading a start that `req` shares and the cache doesn't have yet.
+
+        Without this, a burst of requests with the same long system prompt all miss the cache, because they
+        are admitted together before any of them has stored it. The wait ends when that prompt has been read.
+        """
+        if not self.prefix or not self.config.continuous:
+            return False
+        have = self.prefix.cached(req.blocks)
+        return any(not r.writing and r.blocks[:have + 1] == req.blocks[:have + 1]
+                   for r in self.running.values() if len(req.blocks) > have)
 
     def _prefill(self) -> list[Request]:
         reqs = [r for r in self.running.values() if not r.writing]
@@ -197,6 +214,8 @@ class Engine:
                 while ok < len(guess) and guess[ok] == choice[ok]:
                     ok += 1
                 new = choice[:ok + 1]
+                if guess:  # all right: be bolder. Otherwise: one more than what worked.
+                    r.guess = min(r.guess * 2, self.config.speculate) if ok == len(guess) else ok + 1
                 self.stats.drafted += len(guess)
                 self.stats.accepted += ok
             self._emit(r, new, now)
@@ -207,7 +226,9 @@ class Engine:
     def _draft_room(self, r: Request) -> int:
         if r.temperature > 0:  # sampled requests take one token per step, so a guess would be wasted work
             return 0
-        return min(self.config.speculate, r.max_tokens - len(r.output) - 1)
+        # A step is as wide as its longest guess, and every row pays for that width, so a request whose
+        # guesses keep failing must not go on asking for eight tokens.
+        return min(self.config.speculate, r.guess, r.max_tokens - len(r.output) - 1)
 
     def _tensor(self, x) -> torch.Tensor:
         return torch.tensor(x, device=self.model.device)
