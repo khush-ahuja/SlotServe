@@ -135,6 +135,16 @@ def main() -> None:
 
     outputs: dict[str, dict[str, list]] = {k: {} for k in work}
     runs: dict[tuple, list[dict]] = {}
+    def save() -> None:
+        for (w, s), rs in runs.items():
+            speed = [r["tokens_per_s"] for r in rs]
+            same = [x == y for x, y in zip(outputs[w][s], outputs[w]["one at a time"], strict=True)]
+            mid = sorted(rs, key=lambda r: r["tokens_per_s"])[len(rs) // 2]
+            result["offline"].setdefault(w, {})[s] = mid | {
+                "tokens_per_s": statistics.median(speed), "tokens_per_s_range": [min(speed), max(speed)],
+                "same_output_as_alone": sum(same) / len(same)}
+        (out_dir / "summary.json").write_text(json.dumps(result, indent=1))
+
     for rep in range(a.repeats):
         order = [(w, s) for w in work for s in SYSTEMS]
         random.Random(rep).shuffle(order)  # so that a GPU warming up or slowing down doesn't favour one system
@@ -149,6 +159,7 @@ def main() -> None:
             result["online"].setdefault(s, []).append(r)
             print(f"{rate}/s {s:16} first token p50 {r['ttft_p50']:.2f}s p95 {r['ttft_p95']:.2f}s", flush=True)
     result["peak_gpu_gb"] = torch.cuda.max_memory_allocated() / 1e9
+    save()  # keep these even if the baseline below fails
 
     del model
     gc.collect()
@@ -161,14 +172,7 @@ def main() -> None:
             runs.setdefault((w, "transformers generate"), []).append(r)
             print(f"[{rep}] {w:10} transformers     {r['tokens_per_s']:7.0f} tok/s", flush=True)
 
-    for (w, s), rs in runs.items():
-        speed = [r["tokens_per_s"] for r in rs]
-        same = [x == y for x, y in zip(outputs[w][s], outputs[w]["one at a time"], strict=True)]
-        mid = sorted(rs, key=lambda r: r["tokens_per_s"])[len(rs) // 2]
-        result["offline"].setdefault(w, {})[s] = mid | {
-            "tokens_per_s": statistics.median(speed), "tokens_per_s_range": [min(speed), max(speed)],
-            "same_output_as_alone": sum(same) / len(same)}
-    (out_dir / "summary.json").write_text(json.dumps(result, indent=1))
+    save()
     print(json.dumps(result["offline"], indent=1))
 
 
