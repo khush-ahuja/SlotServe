@@ -1,6 +1,7 @@
-"""Measure what each serving optimisation is worth, one at a time, on one GPU.
+"""Measure what each serving optimisation is worth, one at a time.
 
 python bench/run.py --model Qwen/Qwen2.5-0.5B-Instruct --out results
+python bench/run.py --device cpu --requests 12 --repeats 1 --rates --out results_cpu   # slow, but no GPU needed
 """
 from __future__ import annotations
 
@@ -97,10 +98,11 @@ def transformers_generate(hf, tok, work, stop) -> tuple[dict, list[list[int]]]:
     for i in range(0, len(work), SLOTS):
         batch = work[i:i + SLOTS]
         width = max(len(w["prompt"]) for w in batch)
-        ids = torch.tensor([[tok.pad_token_id] * (width - len(w["prompt"])) + w["prompt"] for w in batch]).cuda()
-        mask = torch.tensor([[0] * (width - len(w["prompt"])) + [1] * len(w["prompt"]) for w in batch]).cuda()
+        pad = [width - len(w["prompt"]) for w in batch]
+        ids = torch.tensor([[tok.pad_token_id] * p + w["prompt"] for p, w in zip(pad, batch, strict=True)])
+        mask = torch.tensor([[0] * p + [1] * (width - p) for p in pad])
         with torch.inference_mode():
-            gen = hf.generate(ids, attention_mask=mask, max_new_tokens=batch[0]["max_tokens"], do_sample=False,
+            gen = hf.generate(ids.to(hf.device), attention_mask=mask.to(hf.device), max_new_tokens=batch[0]["max_tokens"], do_sample=False,
                               repetition_penalty=1.0, eos_token_id=sorted(stop), pad_token_id=tok.pad_token_id)
         for row in gen[:, width:].tolist():
             end = next((j for j, x in enumerate(row) if x in stop), len(row) - 1)
@@ -112,6 +114,7 @@ def transformers_generate(hf, tok, work, stop) -> tuple[dict, list[list[int]]]:
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--model", default="Qwen/Qwen2.5-0.5B-Instruct")
+    p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--requests", type=int, default=128)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--rates", type=float, nargs="*", default=[2, 4, 8, 16])
@@ -122,11 +125,14 @@ def main() -> None:
     folder = fetch(a.model)
     tok, stop = AutoTokenizer.from_pretrained(folder), stop_ids(folder)
     work = build(tok, a.requests)
-    model = Qwen2.from_folder(folder, "cuda", torch.float16)
-    offline(model, {}, work["sql"][:32], stop)  # warm-up, not recorded
+    gpu = a.device.startswith("cuda")
+    dtype = torch.float16 if gpu else torch.float32
+    model = Qwen2.from_folder(folder, a.device, dtype)
+    offline(model, {}, work["sql"][:a.requests][:32], stop)  # warm-up, not recorded
 
-    result = {"model": a.model, "gpu": torch.cuda.get_device_name(0), "torch": torch.__version__,
-              "python": platform.python_version(), "dtype": "float16", "slots": SLOTS, "requests": a.requests,
+    device = torch.cuda.get_device_name(0) if gpu else f"CPU, {torch.get_num_threads()} threads"
+    result = {"model": a.model, "device": device, "dtype": str(dtype).removeprefix("torch."),
+              "torch": torch.__version__, "python": platform.python_version(), "slots": SLOTS, "requests": a.requests,
               "repeats": a.repeats,
               "prompt_tokens": {k: sum(len(w["prompt"]) for w in v) for k, v in work.items()},
               "offline": {}, "online": {}}
@@ -158,13 +164,14 @@ def main() -> None:
             r = online(model, SYSTEMS[s], work["assistant"], stop, rate, seed=1)
             result["online"].setdefault(s, []).append(r)
             print(f"{rate}/s {s:16} first token p50 {r['ttft_p50']:.2f}s p95 {r['ttft_p95']:.2f}s", flush=True)
-    result["peak_gpu_gb"] = torch.cuda.max_memory_allocated() / 1e9
+    if gpu:
+        result["peak_gpu_gb"] = torch.cuda.max_memory_allocated() / 1e9
     save()  # keep these even if the baseline below fails
 
     del model
     gc.collect()
     torch.cuda.empty_cache()
-    hf = AutoModelForCausalLM.from_pretrained(folder, dtype=torch.float16).cuda().eval()
+    hf = AutoModelForCausalLM.from_pretrained(folder, dtype=dtype).to(a.device).eval()
     transformers_generate(hf, tok, work["sql"][:16], stop)
     for rep in range(a.repeats):
         for w in work:
