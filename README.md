@@ -8,7 +8,33 @@ For production, use [vLLM](https://github.com/vllm-project/vllm) or [SGLang](htt
 
 ## Results
 
-The full GPU benchmark has not been run yet. Its numbers, including the cases where an optimisation makes things slower, will be published here.
+Qwen2.5-0.5B-Instruct in 16-bit on one Tesla T4, 16 slots, 128 requests per workload, median of three repeats (range in [`results/summary.json`](results/summary.json)). Output tokens per second:
+
+| Setting | `sql` | `assistant` | `chat` |
+|---|---|---|---|
+| One request at a time | 32 | 32 | 32 |
+| `transformers` `generate`, batches of 16 | 252 | 248 | 345 |
+| SlotServe, static batches of 16 | 252 | 239 | 346 |
+| **Continuous batching** | **334** | **347** | **443** |
+| + prefix cache | 333 | 379 | 447 |
+| + speculative decoding | 405 | 355 | 465 |
+| + both | **421** | 370 | 464 |
+
+- **Continuous batching is the big win: 1.3–1.4× the throughput of `transformers` batches**, because a slot freed by a short answer is refilled at once instead of idling until the longest answer in its batch ends.
+- **The prefix cache served 90% of the `assistant` prompt tokens from memory, yet throughput rose only 9%.** On this GPU, reading a prompt costs little next to writing the answer one token at a time. On `sql` (43% cached) it changed nothing; on `chat` there is no shared start, so no hits and no cost.
+- **Speculation pays where answers repeat the prompt.** On `sql`, 46% of guesses were accepted and throughput rose 21%; on `chat`, 5%; on `assistant`, 2%, and adding it on top of the prefix cache gave no further gain (370 against 379, overlapping ranges).
+
+Waiting time, requests arriving at random (`assistant` prompts):
+
+| Arrivals per second | Median time to first token, static → continuous | 95th percentile total time, static → continuous |
+|---|---|---|
+| 2 | 1.92 s → **0.05 s** | 6.0 s → 3.5 s |
+| 8 | 7.42 s → 1.05 s | 14.7 s → 5.3 s |
+| 16 | 11.30 s → 3.94 s | 23.3 s → 11.0 s |
+
+The cost is a less even stream: with continuous batching, new prompts are read between steps, so the slowest 5% of gaps between tokens grow from about 44 ms to 60–83 ms. The median gap stays at 30 ms.
+
+**Same answers.** In 32-bit on the CPU, every setting returned exactly the tokens of running each request alone, on the real model as in the tests. In 16-bit on the GPU, a different batch size changes rounding and a near-tie can flip: identical outputs were 99–100% on `sql`, 91–95% on `assistant` and 72–79% on `chat`, across all settings. `transformers` `generate` shows the same effect (100%, 94%, 70%), so it comes from 16-bit arithmetic, not from the scheduler. Peak GPU memory was 1.6 GB.
 
 ## How it works
 
@@ -24,8 +50,8 @@ HTTP request ─► queue ─► free slot? ─► copy cached prefix ─► rea
 |---|---|---|
 | [`model.py`](slotserve/model.py) | Qwen2 in plain PyTorch, loads Hugging Face weights | Logits are tested against `transformers`. Shared key/value heads are not copied once per query head, so attention reads the cache in place |
 | [`engine.py`](slotserve/engine.py) | **Continuous batching:** requests join and leave between steps | Long prompts are read in chunks, so a new request doesn't freeze the ones already writing |
-| [`prefix.py`](slotserve/prefix.py) | **Prefix cache:** prompts that start the same share the work | Blocks are keyed by a hash of everything before them, and the end of a prefix is evicted before its start |
-| [`speculate.py`](slotserve/speculate.py) | **Speculative decoding** without a second model: guess by copying from earlier text | A guess is kept only if it equals the model's own choice, so it can cost time but never change the answer |
+| [`prefix.py`](slotserve/prefix.py) | **Prefix cache:** prompts that start the same share the work | Blocks are keyed by a hash of everything before them. When a burst arrives with the same start, one request reads it and the others wait a step for the copy |
+| [`speculate.py`](slotserve/speculate.py) | **Speculative decoding** without a second model: guess by copying from earlier text | A guess is kept only if it equals the model's own choice, so it can cost time but never change the answer. Guesses get longer while they are right and shorter when they are not |
 | [`server.py`](slotserve/server.py) | OpenAI-style completions and chat, streaming, Prometheus metrics | A client that disconnects frees its slot. A full queue answers 429. Unsupported parameters are an error, not ignored |
 
 **One masking rule does most of the work.** A token may look at cache positions up to its own, and nothing else. That covers causality, requests of different lengths, padding, and leftovers from rejected guesses or the slot's previous request, because all of those sit at higher positions and are overwritten before anything can see them.
@@ -59,7 +85,7 @@ python bench/run.py --model Qwen/Qwen2.5-0.5B-Instruct --out results
 
 ## Tests
 
-60 CPU tests on a tiny random model, no downloads: logits against `transformers`, every combination of the four switches against running alone, requests arriving mid-run, stop tokens inside an accepted guess, eviction order, disconnecting clients, an engine crash reaching both clients and the health check.
+64 CPU tests on a tiny random model, no downloads: logits against `transformers`, every combination of the four switches against running alone, requests arriving mid-run, stop tokens inside an accepted guess, eviction order, a burst sharing one prompt, disconnecting clients, an engine crash reaching both clients and the health check.
 
 ```bash
 pip install -e ".[dev]" && pytest
